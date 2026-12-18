@@ -4,6 +4,11 @@ A locally-run web tool for managing muse.ai accounts — a single Go binary with
 
 Email-code login for multiple accounts, encrypted cookie storage, account admission health checks, invite-code scratching / batch redemption, and subscription quota (token) tracking — everything runs **on your own machine**. Account data stays local, while login, health-check, and invite requests send the required credentials to muse.ai.
 
+**AFF MUSE invite codes — enter at sign-up for 1B tokens**<br>
+EZNCZT · 6XNGZL · MYLMEO · ZCT7ZR<br>
+IV9ST1 · A4L5EO · 9TPZTU · EXH6W3<br>
+(limited uses; try the next one if exhausted)
+
 [中文](README.md) · **English** · [Project brief for AI handoff](PROJECT.md)
 
 > ⚠️ This tool is intended for personal management of your own accounts only. Please comply with the muse.ai Terms of Service; mass sign-ups, risk-control evasion and other abuse are outside this tool's design goals.

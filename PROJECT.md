@@ -1,7 +1,7 @@
 # PROJECT.md — muse.ai 账号管理器 项目说明书（供 AI / 新接手者）
 
 > 本文档是给「其他 AI 或新开发者」的一次性上下文包：读完即可继续开发，不必再翻历史会话。
-> 最后更新：2026-12-18 · 对应版本：当前源码（含 2026-11-25 订阅协议适配、2026-11-27 加固版；Release v0.0.1 已发布，后续改动尚未推送）
+> 最后更新：2026-12-18 · 对应版本：Release v0.0.2 已发布（词元修复、行内验证码登录、界面精简、深浅双主题）
 
 ---
 
@@ -242,13 +242,22 @@ $env:MUSE_PROXY='socks5://127.0.0.1:10808'; .\muse-manager.exe serve
 .\启动账号管理.bat
 ```
 
-发布（无 git 环境）：
+发布（无 git 环境，或需要更新 Release 资产时）：
 
 ```powershell
-.\tools\publish-github.ps1 -Token <PAT>     # 默认 tag v0.0.2：创建/复用仓库 → 上传源码树 → 创建或更新 Release + 3 个二进制
-.\tools\publish-github.ps1 -Token <PAT> -Tag v0.0.3 -DraftFile docs\release-v0.0.3.md   # 换 tag/文案
+.\tools\publish-device.ps1 -Tag v0.0.2 -ExpectOwner ztkv   # 设备码授权 + 一键发布（token 只在内存流转）
+# 仅删除仓库：.\tools\publish-device.ps1 -DeleteRepo owner/name（scope 含 delete_repo）
+# 已有 token：.\tools\publish-github.ps1 -Token <PAT> -Tag v0.0.2
 # 或用 gh：先 .\tools\gh-auth-device.ps1 完成设备码授权，再 gh release upload …
 ```
+
+有 git 时（本机已装 MinGit，含 GCM，`C:\Program Files\MinGit\cmd\git.exe`）：
+
+```powershell
+git add -A; git commit -m "..."; git push origin main   # 首次 push 会弹 GitHub 登录（GCM）
+```
+
+**坑**：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会按 ANSI 解析导致报错，.ps1 必须存为 UTF-8 **带 BOM**；发布脚本用 `$args` 数组 splat 会变成位置传参报错，必须显式命名传参。
 
 **注意**：`data/`、`*.exe`、`muse-manager-linux-*`、`release-assets/demo-data/` 已在 `.gitignore`；发布脚本只按白名单上传，不会带出真实数据。
 

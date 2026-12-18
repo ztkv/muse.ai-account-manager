@@ -86,7 +86,7 @@ $relFiles = @(
   'main.go', 'handlers.go', 'store.go', 'status.go', 'login.go', 'redeem.go',
   'invite.go', 'subscription.go', 'fingerprint.go', 'proxy.go', 'crypto.go',
   'checkall_test.go', 'crypto_test.go', 'fingerprint_test.go', 'invite_test.go',
-  'inviterefresh_test.go', 'login_test.go', 'proxy_test.go', 'redeem_test.go',
+  'inviterefresh_test.go',   'login_test.go', 'otp_login_test.go', 'proxy_test.go', 'redeem_test.go',
   'redeembatch_test.go', 'selectaccount_test.go', 'status_test.go', 'store_test.go',
   'subscription_test.go',
   'static/index.html',

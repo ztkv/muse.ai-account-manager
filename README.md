@@ -2,21 +2,17 @@
 
 muse.ai 账号管理器 —— 本地运行的 Web 工具（Go 单二进制，零第三方依赖）。
 
-多账号的验证码登录、Cookie 加密管理、账号准入体检、邀请码刮取 / 批量兑换、订阅额度（词元）跟踪，全部在**本机**完成，数据不上传任何第三方。<br>
-**AFF MUSE 邀请码 注册填入可获得10亿词元**<br>
-EZNCZT<br>
-6XNGZL<br>
-MYLMEO<br>
-ZCT7ZR<br>
-IV9ST1<br>
-A4L5EO<br>
-9TPZTU<br>
-EXH6W3<br>
+多账号的验证码登录、Cookie 加密管理、账号准入体检、邀请码刮取 / 批量兑换、订阅额度（词元）跟踪，全部在**本机**完成；账号数据保存在本机，但登录、体检、邀请等请求会携带必要凭据发送到 muse.ai。
 
-**中文** · [English](README.en.md)
+**AFF MUSE 邀请码 注册填入可获得 10 亿词元**<br>
+EZNCZT · 6XNGZL · MYLMEO · ZCT7ZR<br>
+IV9ST1 · A4L5EO · 9TPZTU · EXH6W3<br>
+（名额有限，失效换下一个试）
+
+**中文** · [English](README.en.md) · [项目说明书（供 AI 接手）](PROJECT.md)
 
 > ⚠️ 本工具仅限个人管理自有账号使用。请遵守 muse.ai 服务条款；批量注册 / 规避风控等滥用行为不在本工具的设计目标内。
-    
+
 ## 功能
 
 - **账号台账**：邮箱验证码登录账号的集中管理；Cookie 以 AES-256-GCM 加密落盘（`data/key.bin` 主密钥）
@@ -27,6 +23,7 @@ EXH6W3<br>
   - ⛔ 区域受限 / 等候名单（hatchAdmissionInvalidated）
   - 🤖 真人验证拦截（checkpoint_url）
   - ⌛ 登录失效 / ⚠️ 无法判定
+- **行内验证码登录**：列表每个账号可直接「📩 验证码」发码登录；登录成功自动刷新该账号的**状态 / 词元 / 邀请人数**，无需再逐项点按钮
 - **邀请码管理**：
   - 首次「刮开」自动完成（GET 展示信息 → POST 生成 / 刷新实时计数）
   - 实时兑换次数（以 POST 实时数据为准，不做陈旧缓存）
@@ -100,11 +97,11 @@ chmod +x muse-manager-linux-amd64
 
 `-open` 自动打开浏览器，或手动访问 <http://127.0.0.1:8787>。Ctrl+C 停止服务。
 
-服务默认绑定 `127.0.0.1`（仅本机可访问）。常用参数：
+服务默认绑定 `127.0.0.1`（仅本机可访问），并校验 Host、Origin 和 JSON 内容类型。非回环地址（如 `0.0.0.0`）**必须**设置访问令牌；远程使用建议 SSH 隧道 + HTTPS。
 
 | 参数 | 说明 |
 |---|---|
-| `-addr` | 监听地址，默认 `127.0.0.1:8787`（确需局域网访问可改 `0.0.0.0:8787`，并务必配合访问令牌） |
+| `-addr` | 监听地址，默认 `127.0.0.1:8787`（改为 `0.0.0.0:8787` 等非回环地址时必须设置访问令牌） |
 | `-data` | 数据目录，默认 `./data` |
 | `-open` | 启动后自动打开浏览器 |
 
@@ -167,7 +164,8 @@ muse-manager import -in backup.json -mode merge   # merge=跳过重复 / replace
 
 ### 9. 安全建议
 
-- 保持默认 `127.0.0.1` 绑定，不要长期暴露公网；远程使用建议 SSH 隧道 + 访问令牌
+- 保持默认 `127.0.0.1` 绑定；本机免令牌模式会拒绝伪造 Host 和跨源请求，但仍建议设置 `MUSE_ACCESS_TOKEN`
+- 不要长期暴露公网；远程使用建议 SSH 隧道 + 访问令牌 + HTTPS
 - `key.bin` 与导出备份等同于账号凭据，勿外发、勿提交代码仓库
 - 求助或分享截图前，确认画面不含真实邮箱、邀请码等敏感信息
 - Cookie 即登录凭据：怀疑泄露时在 muse.ai 重新登录即可使旧 Cookie 失效
@@ -184,22 +182,25 @@ muse-manager import -in backup.json -mode merge   # merge=跳过重复 / replace
 | ⌛ 登录失效 | Cookie 过期：重新走一遍「📩 验证码登录」 |
 | 🎁 额度用尽 | 该账号邀请额度已用完（EXHAUSTED），无法继续刮码 |
 | 🎁 403 Forbidden | 多为 muse.ai 风控或区域限制，更换代理出口后重试 |
-| 「已兑换他人邀请码」如何判定 | 以订阅数据 `topupTotal > 0` 为准（邀请奖励只来自兑换他人码或付费），比邀请接口的 `has_redeemed_invite_code` 字段可靠 |
+| 「已兑换他人邀请码」如何判定 | 以订阅数据 `topupTotal > 0` 为准（邀请奖励只来自兑换他人码或付费）；订阅查询不可用时退回邀请接口自报的 `has_redeemed_invite_code` 字段（2026-11-25 部署后已恢复可信） |
+| 「Muse 邮箱」列如何维护 | 邮箱能力只经加密网关返回，无法纯 HTTP 探测；到 muse.ai 设置 → 连接器 搜索「MUSE邮箱」：能搜到即「已开通」，搜不到即「未开通」，回此工具在编辑弹窗里标记，可附邮箱地址 |
+| 订阅查询报 Server Action 409 | muse.ai 部署更新后 action ID 变更：重新编译新版即可（action ID 与部署绑定，随版本维护）；订阅失败不影响邀请码同步 |
 | key.bin 丢失 | 已加密 Cookie 无法解密，只能逐个重新验证码登录恢复；请日常备份整个 `data/` |
 | 导入后解密失败 | 密文备份须与原 `key.bin` 配对；跨机器导入请用明文导出文件（导入时自动重新加密） |
 
 ## 安全设计
 
-- Cookie 等敏感字段全部 AES-256-GCM 加密，主密钥可用 `MUSE_MASTER_KEY` 环境变量指定（缺省自动生成 `data/key.bin`）
-- 服务默认仅绑定 `127.0.0.1`；设置 `MUSE_ACCESS_TOKEN` 环境变量可开启访问令牌鉴权
-- 数据原子写入（临时文件 + rename），密码学随机源失败时拒绝降级为明文
+- Cookie 等敏感字段在新增、编辑和导入时均使用 AES-256-GCM 加密，主密钥可用 `MUSE_MASTER_KEY` 环境变量指定（缺省自动生成 `data/key.bin`）
+- 服务默认仅绑定 `127.0.0.1`；本机模式校验 Host/Origin/Content-Type，非回环监听强制要求 `MUSE_ACCESS_TOKEN`
+- Web 登录成功后使用 HttpOnly、SameSite=Strict 会话 Cookie，不再通过 URL 或 localStorage 保存访问令牌
+- 数据原子写入（唯一临时文件 + rename），密码学随机源失败时拒绝降级为明文
 - 出站请求复刻浏览器特征头（Sec-Fetch-* / sec-ch-ua / CSRF token），带两级 CSRF 自动重试
 
 ## CLI
 
 ```
 muse-manager serve     [-addr 127.0.0.1:8787] [-data data] [-open]
-muse-manager add       -email a@b.c [-plan free] [-status active] [-tags 标签1,标签2] [-notes …]
+muse-manager add       -email a@b.c [-login-type email_code] [-code-email xx] [-cookie …] [-password …] [-apikey …] [-plan free] [-status active] [-tags 标签1,标签2] [-notes …]
 muse-manager list      [-data data]
 muse-manager show      <ID或邮箱关键词> [-data data] [-reveal]
 muse-manager invite    <ID或邮箱关键词> [-data data]          # 拉取邀请信息（需先录入 Cookie）
@@ -225,9 +226,10 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o mus
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o muse-manager-linux-arm64 .
 ```
 
-Go ≥ 1.22，纯标准库，无第三方依赖。
+Go ≥ 1.25，纯标准库，无第三方依赖。
 
 ## License
 
 MIT，详见 [LICENSE](LICENSE)。
 
+> AI生成
