@@ -115,6 +115,45 @@ func TestAddListUpdateDelete(t *testing.T) {
 	}
 }
 
+// TestMuseMailFieldsPersist Muse 邮箱地址/权限标记应可落盘并归一化。
+func TestMuseMailFieldsPersist(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Account{Email: "m@x.com", Plan: "free", Status: "active", MuseEmail: "teu@muse.ai", MuseMail: normalizeMuseMail("已开通")}
+	if err := s.Add(a); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MuseEmail != "teu@muse.ai" || got.MuseMail != "yes" {
+		t.Fatalf("Muse 邮箱字段写入错误: %+v", got)
+	}
+	// 重新打开同一目录，验证落盘持久化
+	s2, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := s2.Get(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.MuseEmail != "teu@muse.ai" || got2.MuseMail != "yes" {
+		t.Fatalf("Muse 邮箱字段落盘后丢失: %+v", got2)
+	}
+	// 归一化规则
+	cases := map[string]string{"yes": "yes", "TRUE": "yes", "1": "yes", "no": "no", "0": "no", "未开通": "no", "": "", "???": ""}
+	for in, want := range cases {
+		if got := normalizeMuseMail(in); got != want {
+			t.Fatalf("normalizeMuseMail(%q)=%q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestUpdateEmailConflict(t *testing.T) {
 	s := newTestStore(t)
 	a1 := &Account{Email: "one@x.com", Status: "active"}
@@ -132,9 +171,9 @@ func TestMergeImport(t *testing.T) {
 	_ = s.Add(&Account{Email: "a@x.com", Status: "active"})
 	in := []*Account{
 		{ID: "acc_x1", Email: "b@x.com", Status: "active"},
-		{ID: "acc_x2", Email: "a@x.com", Status: "active"},  // email 重复 → skip
-		{ID: "acc_x3", Email: "c@x.com", Status: "weird"},   // 非法状态 → skip
-		{Email: "d@x.com", Status: "active"},                // 无 ID → 自动生成
+		{ID: "acc_x2", Email: "a@x.com", Status: "active"}, // email 重复 → skip
+		{ID: "acc_x3", Email: "c@x.com", Status: "weird"},  // 非法状态 → skip
+		{Email: "d@x.com", Status: "active"},               // 无 ID → 自动生成
 	}
 	added, skipped, err := s.MergeImport(in)
 	if err != nil || added != 2 || skipped != 2 {
@@ -196,5 +235,71 @@ func TestListSortedByCreatedDesc(t *testing.T) {
 	list := s.List()
 	if list[0].Email != "3@x.com" {
 		t.Fatalf("应按创建时间倒序，首个=%s", list[0].Email)
+	}
+}
+
+func TestStoreReturnsDeepCopies(t *testing.T) {
+	s := newTestStore(t)
+	a := &Account{Email: "copy@x.com", Status: "active", Tags: []string{"one"}}
+	if err := s.Add(a); err != nil {
+		t.Fatal(err)
+	}
+	a.Status = "banned"
+	a.Tags[0] = "caller-mutated"
+	got, err := s.Get(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "active" || got.Tags[0] != "one" {
+		t.Fatalf("Add 不应保留调用方指针，实际: %+v", got)
+	}
+	got.Status = "banned"
+	got.Tags[0] = "changed"
+	again, _ := s.Get(a.ID)
+	if again.Status != "active" || again.Tags[0] != "one" {
+		t.Fatalf("Get 应返回深拷贝，实际: %+v", again)
+	}
+	list := s.List()
+	list[0].Email = "changed@x.com"
+	if s.List()[0].Email != "copy@x.com" {
+		t.Fatal("List 应返回深拷贝")
+	}
+}
+
+func TestStoreRollsBackOnSaveFailure(t *testing.T) {
+	s := newTestStore(t)
+	a := &Account{Email: "rollback@x.com", Status: "active"}
+	if err := s.Add(a); err != nil {
+		t.Fatal(err)
+	}
+	s.filePath = t.TempDir()
+	if err := s.Update(a.ID, func(x *Account) error { x.Status = "banned"; return nil }); err == nil {
+		t.Fatal("写入失败时应返回错误")
+	}
+	if got, _ := s.Get(a.ID); got.Status != "active" {
+		t.Fatalf("更新失败后应回滚，实际: %s", got.Status)
+	}
+	if err := s.Delete(a.ID); err == nil {
+		t.Fatal("删除写入失败时应返回错误")
+	}
+	if s.Count() != 1 {
+		t.Fatal("删除失败后应回滚")
+	}
+}
+
+func TestImportReplacesUnsafeID(t *testing.T) {
+	s := newTestStore(t)
+	unsafe := "audit');window.__xss=1;//"
+	incoming := []*Account{{ID: unsafe, Email: "safe@x.com", Status: "active"}}
+	if _, err := s.ReplaceImport(incoming); err != nil {
+		t.Fatal(err)
+	}
+	incoming[0].Email = "caller-mutated@x.com"
+	a := s.List()[0]
+	if a.ID == unsafe || !validAccountID(a.ID) {
+		t.Fatalf("导入 ID 应被替换为安全格式，实际: %q", a.ID)
+	}
+	if a.Email != "safe@x.com" {
+		t.Fatalf("导入不应保留调用方指针，实际: %q", a.Email)
 	}
 }

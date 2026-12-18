@@ -16,7 +16,7 @@ import (
 func validateProxyURL(p string) error {
 	u, err := url.Parse(p)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") {
-		return fmt.Errorf("代理地址无效（支持 http:// 或 socks5://）: %s", p)
+		return fmt.Errorf("代理地址无效（支持 http:// 或 socks5://）: %s", redactProxy(p))
 	}
 	return nil
 }
@@ -30,6 +30,15 @@ func effectiveProxy(accountProxy, globalProxy string) string {
 		return p
 	}
 	return strings.TrimSpace(os.Getenv("MUSE_PROXY"))
+}
+
+func redactProxy(proxyURL string) string {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return "***"
+	}
+	u.User = nil
+	return u.String()
 }
 
 // newMuseClient 构造访问 muse.ai 的 HTTP 客户端（可选代理）。
@@ -52,7 +61,7 @@ func hintProxyOnNetErr(err error) error {
 	}
 	msg := err.Error()
 	markers := []string{
-		"TLS handshake timeout", "connection refused", "context deadline exceeded",
+		"TLS handshake timeout", "connection refused", "actively refused", "context deadline exceeded",
 		"Client.Timeout", "no such host", "i/o timeout", "proxyconnect", "EOF",
 		"network is unreachable", "connection reset",
 	}

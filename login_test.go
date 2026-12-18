@@ -114,6 +114,23 @@ func TestLoginVerifyWrongCode(t *testing.T) {
 	}
 }
 
+func TestLoginVerifyAttemptLimit(t *testing.T) {
+	ts, _ := newLoginMock(t)
+	pool := newLoginSessionsWithBase(ts.URL)
+	sid, _, err := pool.LoginSendOTP("limit@test.com", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := pool.LoginVerify(sid, "000000"); err == nil {
+			t.Fatal("错误验证码应报错")
+		}
+	}
+	if _, err := pool.LoginVerify(sid, "123456"); err == nil || !strings.Contains(err.Error(), "次数") {
+		t.Fatalf("超过尝试次数应锁定会话, got %v", err)
+	}
+}
+
 func TestLoginSendOTPValidation(t *testing.T) {
 	pool := newLoginSessions()
 	if _, _, err := pool.LoginSendOTP("", ""); err == nil {
@@ -142,22 +159,16 @@ func TestLoginSessionExpiry(t *testing.T) {
 	}
 }
 
-func TestLoginVerifyRepeatReturnsCached(t *testing.T) {
+func TestLoginVerifyRepeatRejected(t *testing.T) {
 	ts, order := newLoginMock(t)
 	pool := newLoginSessionsWithBase(ts.URL)
 	sid, _, _ := pool.LoginSendOTP("user@test.com", "")
-	res1, err := pool.LoginVerify(sid, "123456")
-	if err != nil {
+	if _, err := pool.LoginVerify(sid, "123456"); err != nil {
 		t.Fatal(err)
 	}
-	res2, err := pool.LoginVerify(sid, "123456")
-	if err != nil {
-		t.Fatal(err)
+	if _, err := pool.LoginVerify(sid, "123456"); err == nil {
+		t.Fatal("已消费的登录会话不应重复返回 Cookie")
 	}
-	if res1.Cookie != res2.Cookie {
-		t.Fatal("重复 verify 应返回缓存结果")
-	}
-	// 链不应重复执行（4 步只跑一次）
 	if len(*order) != 4 {
 		t.Fatalf("重复 verify 不应重放链路: %v", *order)
 	}

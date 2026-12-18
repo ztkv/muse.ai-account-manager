@@ -51,10 +51,35 @@ func LoadMasterKey(dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(keyPath, b, 0o600); err != nil {
-		return nil, fmt.Errorf("写入密钥文件失败: %w", err)
+	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		if _, err := f.Write(b); err != nil {
+			_ = f.Close()
+			_ = os.Remove(keyPath)
+			return nil, fmt.Errorf("写入密钥文件失败: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(keyPath)
+			return nil, fmt.Errorf("同步密钥文件失败: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(keyPath)
+			return nil, fmt.Errorf("关闭密钥文件失败: %w", err)
+		}
+		return b, nil
 	}
-	return b, nil
+	if !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("创建密钥文件失败: %w", err)
+	}
+	existing, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取密钥文件失败: %w", err)
+	}
+	if len(existing) != 32 {
+		return nil, fmt.Errorf("密钥文件 %s 长度异常（%d 字节，应为 32）", keyPath, len(existing))
+	}
+	return existing, nil
 }
 
 // NewCrypto 用主密钥构造加解密器。

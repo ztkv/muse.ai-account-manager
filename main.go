@@ -1,34 +1,40 @@
 // main.go — muse.ai 账号管理系统入口（Web 服务 + 命令行工具）。
 //
 // 用法：
-//   muse-manager serve   [-addr 127.0.0.1:8787] [-data data] [-open]
-//   muse-manager add     -email xx [-password ..] [-apikey ..] [-plan free] [-status active] ...
-//   muse-manager list    [-data data]
-//   muse-manager show    <ID或邮箱关键词> [-data data] [-reveal]
-//   muse-manager invite  <ID或邮箱关键词> [-data data]   拉取邀请信息（需先录入 Cookie）
-//   muse-manager check   <ID或邮箱关键词> [-data data]   准入体检（auth/check）
-//   muse-manager redeem <ID或邮箱关键词> <邀请码> [-data data]  兑换邀请码（自动 VM 唤醒）
-//   muse-manager login <邮箱> [-code xxx] [-save] [-data data]  验证码登录取 Cookie
-//   muse-manager set-proxy [socks5://…] [-data data]    设置/清除全局默认代理
-//   muse-manager delete  <ID> [-data data] [-f]
-//   muse-manager export  [-data data] [-out backup.json] [-reveal]
-//   muse-manager import  -in backup.json [-data data] [-mode merge]
+//
+//	muse-manager serve   [-addr 127.0.0.1:8787] [-data data] [-open]
+//	muse-manager add     -email xx [-password ..] [-apikey ..] [-plan free] [-status active] ...
+//	muse-manager list    [-data data]
+//	muse-manager show    <ID或邮箱关键词> [-data data] [-reveal]
+//	muse-manager invite  <ID或邮箱关键词> [-data data]   拉取邀请信息（需先录入 Cookie）
+//	muse-manager check   <ID或邮箱关键词> [-data data]   准入体检（auth/check）
+//	muse-manager redeem <ID或邮箱关键词> <邀请码> [-data data]  兑换邀请码（自动 VM 唤醒）
+//	muse-manager login <邮箱> [-code xxx] [-save] [-data data]  验证码登录取 Cookie
+//	muse-manager set-proxy [socks5://…] [-data data]    设置/清除全局默认代理
+//	muse-manager delete  <ID> [-data data] [-f]
+//	muse-manager export  [-data data] [-out backup.json] [-reveal]
+//	muse-manager import  -in backup.json [-data data] [-mode merge]
 //
 // 可选环境变量：
-//   MUSE_ACCESS_TOKEN  Web 访问令牌（设置后页面需先登录）
-//   MUSE_MASTER_KEY    主密钥（hex 32 字节或任意字符串）；默认自动生成 key.bin
+//
+//	MUSE_ACCESS_TOKEN  Web 访问令牌（设置后页面需先登录）
+//	MUSE_MASTER_KEY    主密钥（hex 32 字节或任意字符串）；默认自动生成 key.bin
 package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -150,6 +156,11 @@ func cmdServe(args []string) error {
 	open := fs.Bool("open", false, "启动后自动打开浏览器")
 	_ = fs.Parse(reorderForFlagParse(fs, args))
 
+	token := strings.TrimSpace(os.Getenv("MUSE_ACCESS_TOKEN"))
+	if !isLoopbackListenAddr(*addr) && token == "" {
+		return fmt.Errorf("监听非回环地址时必须设置 MUSE_ACCESS_TOKEN")
+	}
+
 	store, err := openStore(*data)
 	if err != nil {
 		return err
@@ -158,7 +169,7 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &Server{store: store, crypto: crypto, token: strings.TrimSpace(os.Getenv("MUSE_ACCESS_TOKEN")), logins: newLoginSessions()}
+	srv := &Server{store: store, crypto: crypto, token: token, logins: newLoginSessions(), sem: make(chan struct{}, 8)}
 
 	url := "http://" + *addr
 	fmt.Println("┌─────────────────────────────────────────────┐")
@@ -173,9 +184,9 @@ func cmdServe(args []string) error {
 	}
 	switch {
 	case strings.TrimSpace(store.GetSettings().Proxy) != "":
-		fmt.Println("  全局代理 :", store.GetSettings().Proxy, "（settings.json，页面右上角「⚙ 代理」可改）")
+		fmt.Println("  全局代理 :", redactProxy(store.GetSettings().Proxy), "（settings.json，页面右上角「⚙ 代理」可改）")
 	case strings.TrimSpace(os.Getenv("MUSE_PROXY")) != "":
-		fmt.Println("  全局代理 :", os.Getenv("MUSE_PROXY"), "（环境变量 MUSE_PROXY）")
+		fmt.Println("  全局代理 :", redactProxy(os.Getenv("MUSE_PROXY")), "（环境变量 MUSE_PROXY）")
 	default:
 		fmt.Println("  全局代理 : 未设置——muse.ai 请求将直连（国内通常不可达，请点页面右上角「⚙ 代理」设置）")
 	}
@@ -183,7 +194,27 @@ func cmdServe(args []string) error {
 	if *open {
 		openBrowser(url)
 	}
-	return http.ListenAndServe(*addr, srv.Routes())
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 func openBrowser(url string) {
@@ -743,7 +774,7 @@ func cmdExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	data := fs.String("data", "data", "数据目录")
 	out := fs.String("out", "", "输出文件（默认 muse-backup-时间戳.json）")
-	reveal := fs.Bool("reveal", false, "导出明文密码（敏感！）")
+	reveal := fs.Bool("reveal", false, "导出明文敏感字段（敏感！）")
 	_ = fs.Parse(reorderForFlagParse(fs, args))
 	store, err := openStore(*data)
 	if err != nil {
@@ -758,10 +789,15 @@ func cmdExport(args []string) error {
 	for _, a := range list {
 		cp := *a
 		if *reveal {
-			for _, v := range []*string{&cp.Password, &cp.APIKey} {
-				if pt, e := crypto.Decrypt(*v); e == nil {
-					*v = pt
+			for _, v := range []*string{&cp.Password, &cp.APIKey, &cp.Cookie} {
+				if *v == "" {
+					continue
 				}
+				pt, e := crypto.Decrypt(*v)
+				if e != nil {
+					return fmt.Errorf("明文导出失败：%w", e)
+				}
+				*v = pt
 			}
 		}
 		accs = append(accs, &cp)
@@ -777,7 +813,7 @@ func cmdExport(args []string) error {
 		return err
 	}
 	fmt.Printf("已导出 %d 个账号 -> %s（%s）\n", len(accs), absPath(*out),
-		map[bool]string{true: "含明文密码，请妥善保管", false: "密码为密文"}[*reveal])
+		map[bool]string{true: "含明文敏感字段，请妥善保管", false: "敏感字段为密文"}[*reveal])
 	return nil
 }
 
@@ -809,7 +845,10 @@ func cmdImport(args []string) error {
 		return err
 	}
 	for _, a := range db.Accounts {
-		for _, f := range []*string{&a.Password, &a.APIKey} {
+		if a == nil {
+			return fmt.Errorf("导入文件包含空账号记录")
+		}
+		for _, f := range []*string{&a.Password, &a.APIKey, &a.Cookie} {
 			if *f != "" && !IsEncrypted(*f) {
 				*f = crypto.Encrypt(*f)
 			}

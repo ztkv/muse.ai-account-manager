@@ -37,7 +37,7 @@ type MuseInvite struct {
 	UseCount              int    `json:"use_count"`
 	UsesRemaining         int    `json:"uses_remaining"`
 	ShareText             string `json:"share_text"`
-	HasRedeemedInviteCode bool   `json:"has_redeemed_invite_code"` // 注意：实测不可靠，仅参考
+	HasRedeemedInviteCode bool   `json:"has_redeemed_invite_code"` // 2026-11-25 部署后已修复可信；订阅查询失败时的兑换判定后备信号
 	Title                 string `json:"title"`
 	Subtitle              string `json:"subtitle"`
 	PublishableKey        string `json:"publishable_key,omitempty"`

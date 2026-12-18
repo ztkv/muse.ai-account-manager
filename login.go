@@ -1,18 +1,20 @@
 // login.go — 存量账号邮箱验证码登录链（服务端代请求，直接获取 Cookie）。
 // 实测链路（2026-11-16，临时邮箱真实验证通过）：
-//   ① POST /api/auth/native/restart {"resume":false}
-//        → 201 {csrf_token}（Set-Cookie 种 hatch_native_auth_* Cookie 组）
-//   ② POST /api/auth/native/send-otp {"contact_point":email}
-//        → 201 {registration_state:"otp_sent", flow:"login", has_muse_account:bool}
-//   ③ POST /api/auth/native/confirm-otp
-//        {"otp_code","remember_device":true,"supports_muse_link_transparency":true}
-//        → 200 {redirect_to, auth_meta_session:{frl_access_token, frl_account_id}}
-//        特殊分支（2026-11-16 区域受限账号实测）：返回
-//        {registration_state:"account_selection_required", accounts:[{account_id,...}]}
-//        → ③b POST /api/auth/native/select-account {"account_id":...}（自动选号）
-//           → 200 {auth_meta_session:{...}}（与 ③ 成功形态相同）
-//   ④ POST /api/auth/save-account {} → 200 {saved:true}（Set-Cookie 下发 hatch_sess）
-//   ⑤ GET /api/hatch/invite → 200 即登录态有效（验证用）。
+//
+//	① POST /api/auth/native/restart {"resume":false}
+//	     → 201 {csrf_token}（Set-Cookie 种 hatch_native_auth_* Cookie 组）
+//	② POST /api/auth/native/send-otp {"contact_point":email}
+//	     → 201 {registration_state:"otp_sent", flow:"login", has_muse_account:bool}
+//	③ POST /api/auth/native/confirm-otp
+//	     {"otp_code","remember_device":true,"supports_muse_link_transparency":true}
+//	     → 200 {redirect_to, auth_meta_session:{frl_access_token, frl_account_id}}
+//	     特殊分支（2026-11-16 区域受限账号实测）：返回
+//	     {registration_state:"account_selection_required", accounts:[{account_id,...}]}
+//	     → ③b POST /api/auth/native/select-account {"account_id":...}（自动选号）
+//	        → 200 {auth_meta_session:{...}}（与 ③ 成功形态相同）
+//	④ POST /api/auth/save-account {} → 200 {saved:true}（Set-Cookie 下发 hatch_sess）
+//	⑤ GET /api/hatch/invite → 200 即登录态有效（验证用）。
+//
 // 关键点：所有请求必须带 Sec-Fetch-* 浏览器特征头 + X-Hatch-CSRF-Token（restart 响应值）；
 // saved-accounts/select-account 是 Cookie 态多账号选择端点，与 ③b 的 native
 // select-account 不同，误调会 csrfFailed。
@@ -32,7 +34,7 @@ const loginSessionTTL = 10 * time.Minute
 
 // LoginResult 登录成功结果。
 type LoginResult struct {
-	Cookie       string `json:"cookie"`         // 完整 Cookie 串（name=value; ...）
+	Cookie       string `json:"cookie"` // 完整 Cookie 串（name=value; ...）
 	Email        string `json:"email"`
 	AccountID    string `json:"account_id,omitempty"` // frl_account_id
 	HatchSessLen int    `json:"hatch_sess_len"`
@@ -91,9 +93,8 @@ type loginSession struct {
 	csrf     string
 	proxy    string
 	created  time.Time
-	lastSent time.Time
-	done     bool
-	result   *LoginResult
+	attempts int
+	used     bool
 }
 
 func (s *loginSession) header() string {
@@ -152,15 +153,11 @@ func newLoginSessionsWithBase(base string) *loginSessions {
 	return &loginSessions{base: base, sessions: map[string]*loginSession{}}
 }
 
-// cleanup 清理过期会话（创建超 TTL 或完成超 5 分钟）。
+// cleanup 清理过期会话（创建超过 TTL）。
 func (p *loginSessions) cleanup() {
 	now := time.Now()
 	for id, s := range p.sessions {
-		limit := s.created.Add(loginSessionTTL)
-		if s.done {
-			limit = s.lastSent.Add(5 * time.Minute)
-		}
-		if now.After(limit) {
+		if now.After(s.created.Add(loginSessionTTL)) {
 			delete(p.sessions, id)
 		}
 	}
@@ -231,8 +228,6 @@ func (p *loginSessions) LoginSendOTP(email, proxyURL string) (string, *bool, err
 	if json.Unmarshal(body, &sr) == nil {
 		hasAccount = sr.HasMuseAccount
 	}
-	s.lastSent = time.Now()
-
 	id := uuidv4()
 	p.mu.Lock()
 	p.cleanup()
@@ -255,9 +250,22 @@ func (p *loginSessions) LoginVerify(sessionID, code string) (*LoginResult, error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.done && s.result != nil {
-		return s.result, nil
+	if s.used {
+		return nil, fmt.Errorf("登录会话已使用，请重新发送验证码")
 	}
+	if time.Since(s.created) > loginSessionTTL {
+		p.mu.Lock()
+		delete(p.sessions, sessionID)
+		p.mu.Unlock()
+		return nil, fmt.Errorf("登录会话已过期，请重新发送验证码")
+	}
+	if s.attempts >= 5 {
+		p.mu.Lock()
+		delete(p.sessions, sessionID)
+		p.mu.Unlock()
+		return nil, fmt.Errorf("验证码尝试次数过多，请重新发送验证码")
+	}
+	s.attempts++
 
 	// ③ confirm-otp（关键字段 supports_muse_link_transparency 必须为 true）
 	payload, _ := json.Marshal(map[string]any{
@@ -348,7 +356,9 @@ func (p *loginSessions) LoginVerify(sessionID, code string) (*LoginResult, error
 		AccountID:    cr.AuthMetaSession.FrlAccountID,
 		HatchSessLen: len(sess),
 	}
-	s.done = true
-	s.result = res
+	s.used = true
+	p.mu.Lock()
+	delete(p.sessions, sessionID)
+	p.mu.Unlock()
 	return res, nil
 }

@@ -13,7 +13,7 @@ echo ==============================================
 echo        muse.ai 账号管理系统  一键启动
 echo ==============================================
 echo.
-set "MUSE_PROXY=socks5://127.0.0.1:10808"
+if not defined MUSE_PROXY set "MUSE_PROXY=socks5://127.0.0.1:10808"
 echo 程序目录 : %cd%
 echo 数据目录 : %cd%\data
 echo 访问地址 : http://127.0.0.1:8787
@@ -23,7 +23,7 @@ echo [提示] 浏览器将自动打开；关闭本窗口即停止服务。
 echo [提示] 需要自定义端口可这样启动:  启动账号管理.bat -addr 127.0.0.1:9000
 echo.
 
-muse-manager.exe serve -open 
+muse-manager.exe serve -open %*
 
 echo.
 echo 服务已退出。

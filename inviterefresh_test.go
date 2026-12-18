@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +68,136 @@ func TestFetchInviteAllRoute(t *testing.T) {
 	sum := body.Data.Summary
 	if sum.Total != 2 || sum.Skipped != 1 || sum.Failed != 1 || sum.Refreshed != 0 {
 		t.Fatalf("汇总应为 total=2 skipped=1 failed=1, got %+v", sum)
+	}
+}
+
+func TestSecurityBlocksCrossOriginAndForgedHost(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.Add(&Account{Email: "keep@x.com", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	cr, _ := NewCrypto(make([]byte, 32))
+	srv := &Server{store: st, crypto: cr}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/import?mode=replace", strings.NewReader(`{"accounts":[]}`))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Origin", "http://attacker.example")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("跨源请求应被拒绝, got %d", resp.StatusCode)
+	}
+	if st.Count() != 1 {
+		t.Fatal("跨源请求不应修改账号数据")
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/config", nil)
+	req.Host = "attacker.example"
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("伪造 Host 应被拒绝, got %d", resp.StatusCode)
+	}
+}
+
+func TestAuthCookieAndQueryTokenRejected(t *testing.T) {
+	st := newTestStore(t)
+	cr, _ := NewCrypto(make([]byte, 32))
+	srv := &Server{store: st, crypto: cr, token: "secret-token"}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/accounts?token=secret-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("URL 令牌应被拒绝, got %d", resp.StatusCode)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/login", "application/json", strings.NewReader(`{"token":"secret-token"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("登录应成功, got %d", resp.StatusCode)
+	}
+	cookies := resp.Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("应下发 HttpOnly SameSite=Strict 会话 Cookie: %+v", cookies)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/accounts", nil)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("会话 Cookie 应可通过鉴权, got %d", resp.StatusCode)
+	}
+}
+
+func TestConfigDoesNotExposeProxyCredentials(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.SaveSettings(Settings{Proxy: "http://user:pass@127.0.0.1:7890"}); err != nil {
+		t.Fatal(err)
+	}
+	cr, _ := NewCrypto(make([]byte, 32))
+	srv := &Server{store: st, crypto: cr}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "user:pass") || strings.Contains(string(body), "127.0.0.1:7890") {
+		t.Fatalf("公开配置不应泄露代理地址: %s", body)
+	}
+	if !strings.Contains(string(body), `"proxy_configured":true`) {
+		t.Fatalf("应仅返回代理是否已配置: %s", body)
+	}
+}
+
+func TestImportEncryptsCookieAndSanitizesID(t *testing.T) {
+	st := newTestStore(t)
+	cr, _ := NewCrypto(make([]byte, 32))
+	srv := &Server{store: st, crypto: cr}
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	payload := `{"version":1,"accounts":[{"id":"audit');window.__xss=1;//","email":"import@x.com","status":"active","cookie":"hatch_sess=secret"}]}`
+	resp, err := http.Post(ts.URL+"/api/import?mode=replace", "application/json", strings.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("导入应成功, got %d", resp.StatusCode)
+	}
+	a := st.List()[0]
+	if !validAccountID(a.ID) {
+		t.Fatalf("导入 ID 应被清理, got %q", a.ID)
+	}
+	if !IsEncrypted(a.Cookie) {
+		t.Fatalf("Cookie 应加密落盘, got %q", a.Cookie)
+	}
+	plain, err := cr.Decrypt(a.Cookie)
+	if err != nil || plain != "hatch_sess=secret" {
+		t.Fatalf("Cookie 解密失败: plain=%q err=%v", plain, err)
 	}
 }

@@ -6,8 +6,12 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,11 +24,18 @@ var staticFS embed.FS
 
 // Server HTTP 服务。
 type Server struct {
-	store    *Store
-	crypto   *Crypto
-	token    string // 访问令牌；为空表示免认证（默认仅绑定 127.0.0.1）
-	logins   *loginSessions // 验证码登录会话池（内存）
+	store  *Store
+	crypto *Crypto
+	token  string         // 访问令牌；为空时仅允许受保护的本机回环访问
+	logins *loginSessions // 验证码登录会话池（内存）
+	sem    chan struct{}  // 全局 HTTP 并发上限
 }
+
+const (
+	authCookieName = "muse_session"
+	maxJSONBody    = 10 << 20
+	maxBatchIDs    = 500
+)
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -40,62 +51,172 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
 }
 
+func (s *Server) securityMW(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+			if s.token == "" && !isLoopbackHost(r.Host) {
+				writeErr(w, http.StatusForbidden, "禁止访问：本机免令牌模式仅接受 localhost 或回环地址")
+				return
+			}
+			if !validRequestOrigin(r) {
+				writeErr(w, http.StatusForbidden, "禁止跨源访问")
+				return
+			}
+			if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
+				mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil || mediaType != "application/json" {
+					writeErr(w, http.StatusUnsupportedMediaType, "请求必须使用 application/json")
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) concurrencyMW(next http.Handler) http.Handler {
+	if s.sem == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case s.sem <- struct{}{}:
+			defer func() { <-s.sem }()
+		case <-r.Context().Done():
+			return
+		default:
+			writeErr(w, http.StatusTooManyRequests, "服务繁忙，请稍后重试")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if strings.HasPrefix(host, "[") {
+		if end := strings.Index(host, "]"); end >= 0 {
+			host = host[1:end]
+		}
+	} else if strings.Count(host, ":") == 1 {
+		host = strings.SplitN(host, ":", 2)[0]
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	return isLoopbackHost(host)
+}
+
+func validRequestOrigin(r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		return strings.EqualFold(u.Scheme, scheme) && strings.EqualFold(u.Host, r.Host)
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
+	case "", "same-origin", "same-site", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // AccountView 对外输出的账号视图：敏感字段仅返回掩码。
 type AccountView struct {
-	ID          string   `json:"id"`
-	Email       string   `json:"email"`
-	LoginType   string   `json:"login_type"`
-	CodeEmail   string   `json:"code_email"`
-	Proxy       string   `json:"proxy"`
-	InviteCode  string   `json:"invite_code"`
-	InviteInfo  string   `json:"invite_info"`
-	InviteSyncedAt string `json:"invite_synced_at"`
-	CheckInfo   string   `json:"check_info"`
-	CheckedAt   string   `json:"checked_at"`
-	RedeemInfo  string   `json:"redeem_info"`
-	RedeemedAt  string   `json:"redeemed_at"`
-	Plan        string   `json:"plan"`
-	Status      string   `json:"status"`
-	Balance     string   `json:"balance"`
-	ExpiresAt   string   `json:"expires_at"`
-	Tags        []string `json:"tags"`
-	Notes       string   `json:"notes"`
-	HasPassword bool     `json:"has_password"`
-	HasAPIKey   bool     `json:"has_api_key"`
-	HasCookie   bool     `json:"has_cookie"`
-	LastUsedAt  string   `json:"last_used_at"`
-	CreatedAt   string   `json:"created_at"`
-	UpdatedAt   string   `json:"updated_at"`
+	ID             string   `json:"id"`
+	Email          string   `json:"email"`
+	LoginType      string   `json:"login_type"`
+	CodeEmail      string   `json:"code_email"`
+	MuseEmail      string   `json:"muse_email"`
+	MuseMail       string   `json:"muse_mail"`
+	Proxy          string   `json:"proxy"`
+	InviteCode     string   `json:"invite_code"`
+	InviteInfo     string   `json:"invite_info"`
+	InviteSyncedAt string   `json:"invite_synced_at"`
+	CheckInfo      string   `json:"check_info"`
+	CheckedAt      string   `json:"checked_at"`
+	RedeemInfo     string   `json:"redeem_info"`
+	RedeemedAt     string   `json:"redeemed_at"`
+	Plan           string   `json:"plan"`
+	Status         string   `json:"status"`
+	Balance        string   `json:"balance"`
+	ExpiresAt      string   `json:"expires_at"`
+	Tags           []string `json:"tags"`
+	Notes          string   `json:"notes"`
+	HasPassword    bool     `json:"has_password"`
+	HasAPIKey      bool     `json:"has_api_key"`
+	HasCookie      bool     `json:"has_cookie"`
+	LastUsedAt     string   `json:"last_used_at"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
 }
 
 func maskOf(v string) bool { return v != "" }
 
+// normalizeMuseMail 归一化「Muse 邮箱权限」标记：yes / no / 空（未知）。
+func normalizeMuseMail(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "yes", "true", "1", "已开通", "开通":
+		return "yes"
+	case "no", "false", "0", "未开通":
+		return "no"
+	}
+	return ""
+}
+
 func toView(a *Account) AccountView {
 	return AccountView{
-		ID:          a.ID,
-		Email:       a.Email,
-		LoginType:   a.LoginType,
-		CodeEmail:   a.CodeEmail,
-		Proxy:       a.Proxy,
-		InviteCode:  a.InviteCode,
-		InviteInfo:  a.InviteInfo,
+		ID:             a.ID,
+		Email:          a.Email,
+		LoginType:      a.LoginType,
+		CodeEmail:      a.CodeEmail,
+		MuseEmail:      a.MuseEmail,
+		MuseMail:       a.MuseMail,
+		Proxy:          a.Proxy,
+		InviteCode:     a.InviteCode,
+		InviteInfo:     a.InviteInfo,
 		InviteSyncedAt: a.InviteSyncedAt,
-		CheckInfo:   a.CheckInfo,
-		CheckedAt:   a.CheckedAt,
-		RedeemInfo:  a.RedeemInfo,
-		RedeemedAt:  a.RedeemedAt,
-		Plan:        a.Plan,
-		Status:      a.Status,
-		Balance:     a.Balance,
-		ExpiresAt:   a.ExpiresAt,
-		Tags:        a.Tags,
-		Notes:       a.Notes,
-		HasPassword: maskOf(a.Password),
-		HasAPIKey:   maskOf(a.APIKey),
-		HasCookie:   maskOf(a.Cookie),
-		LastUsedAt:  a.LastUsedAt,
-		CreatedAt:   a.CreatedAt,
-		UpdatedAt:   a.UpdatedAt,
+		CheckInfo:      a.CheckInfo,
+		CheckedAt:      a.CheckedAt,
+		RedeemInfo:     a.RedeemInfo,
+		RedeemedAt:     a.RedeemedAt,
+		Plan:           a.Plan,
+		Status:         a.Status,
+		Balance:        a.Balance,
+		ExpiresAt:      a.ExpiresAt,
+		Tags:           a.Tags,
+		Notes:          a.Notes,
+		HasPassword:    maskOf(a.Password),
+		HasAPIKey:      maskOf(a.APIKey),
+		HasCookie:      maskOf(a.Cookie),
+		LastUsedAt:     a.LastUsedAt,
+		CreatedAt:      a.CreatedAt,
+		UpdatedAt:      a.UpdatedAt,
 	}
 }
 
@@ -114,6 +235,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("POST /api/logout", s.auth(s.handleLogout))
 	mux.HandleFunc("GET /api/accounts", s.auth(s.handleList))
 	mux.HandleFunc("POST /api/accounts", s.auth(s.handleCreate))
 	mux.HandleFunc("GET /api/accounts/{id}", s.auth(s.handleGet))
@@ -122,6 +244,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/accounts/{id}/secret", s.auth(s.handleSecret))
 	mux.HandleFunc("POST /api/accounts/{id}/fetch-invite", s.auth(s.handleFetchInvite))
 	mux.HandleFunc("POST /api/login/send-otp", s.auth(s.handleLoginSendOTP))
+	mux.HandleFunc("POST /api/accounts/{id}/send-otp", s.auth(s.handleAccountSendOTP))
+	mux.HandleFunc("POST /api/accounts/{id}/verify-otp", s.auth(s.handleAccountVerifyOTP))
 	mux.HandleFunc("POST /api/login/verify", s.auth(s.handleLoginVerify))
 	mux.HandleFunc("POST /api/accounts/check-all", s.auth(s.handleCheckAll))
 	mux.HandleFunc("POST /api/accounts/fetch-invite-all", s.auth(s.handleFetchInviteAll))
@@ -134,7 +258,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/touch", s.auth(s.handleTouch))
 	mux.HandleFunc("GET /api/export", s.auth(s.handleExport))
 	mux.HandleFunc("POST /api/import", s.auth(s.handleImport))
-	return s.logMW(mux)
+	return s.concurrencyMW(s.securityMW(s.logMW(mux)))
 }
 
 func (s *Server) logMW(next http.Handler) http.Handler {
@@ -148,13 +272,15 @@ func (s *Server) logMW(next http.Handler) http.Handler {
 	})
 }
 
-// auth 访问令牌校验（支持 X-Auth-Token 头或 ?token= 参数）。
+// auth 访问令牌校验（支持 X-Auth-Token 头或 HttpOnly 会话 Cookie）。
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.token != "" {
 			got := r.Header.Get("X-Auth-Token")
 			if got == "" {
-				got = r.URL.Query().Get("token")
+				if c, err := r.Cookie(authCookieName); err == nil {
+					got = c.Value
+				}
 			}
 			if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
 				writeErr(w, http.StatusUnauthorized, "未授权：访问令牌缺失或不正确")
@@ -181,9 +307,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{
-		"auth_required": s.token != "",
-		"accounts":      s.store.Count(),
-		"proxy":         effectiveProxy("", s.store.GetSettings().Proxy),
+		"auth_required":    s.token != "",
+		"accounts":         s.store.Count(),
+		"proxy_configured": effectiveProxy("", s.store.GetSettings().Proxy) != "",
 	})
 }
 
@@ -203,7 +329,28 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "访问令牌不正确")
 		return
 	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    s.token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
 	writeOK(w, map[string]any{"auth_required": true, "verified": true})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     authCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeOK(w, map[string]any{"logged_out": true})
 }
 
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +371,8 @@ type accountInput struct {
 	Email      string   `json:"email"`
 	LoginType  string   `json:"login_type"`
 	CodeEmail  string   `json:"code_email"`
+	MuseEmail  string   `json:"muse_email"`
+	MuseMail   string   `json:"muse_mail"`
 	Password   string   `json:"password"`
 	APIKey     string   `json:"api_key"`
 	Cookie     string   `json:"cookie"`
@@ -266,6 +415,8 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		Email:      in.Email,
 		LoginType:  in.LoginType,
 		CodeEmail:  in.CodeEmail,
+		MuseEmail:  strings.TrimSpace(in.MuseEmail),
+		MuseMail:   normalizeMuseMail(in.MuseMail),
 		Password:   s.crypto.Encrypt(in.Password),
 		APIKey:     s.crypto.Encrypt(in.APIKey),
 		Cookie:     s.crypto.Encrypt(in.Cookie),
@@ -309,6 +460,8 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		a.Email = in.Email
 		a.LoginType = strings.TrimSpace(in.LoginType)
 		a.CodeEmail = in.CodeEmail
+		a.MuseEmail = strings.TrimSpace(in.MuseEmail)
+		a.MuseMail = normalizeMuseMail(in.MuseMail)
 		if in.Password == secretClear {
 			a.Password = ""
 		} else if in.Password != "" {
@@ -412,7 +565,10 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Proxy string `json:"proxy"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误")
+		return
+	}
 	proxy := strings.TrimSpace(req.Proxy)
 	if proxy == "" {
 		proxy = effectiveProxy("", s.store.GetSettings().Proxy)
@@ -440,21 +596,22 @@ type inviteRefreshOutcome struct {
 	MaxUses       int    `json:"max_uses"`
 	UseCount      int    `json:"use_count"`
 	UsesRemaining int    `json:"uses_remaining"`
-	TopupTotal    int64  `json:"topup_total,omitempty"`     // 订阅加购/奖励额度（>0=已兑换他人码）
-	HasRedeemed   bool   `json:"has_redeemed,omitempty"`    // 依据订阅数据的可靠判定
-	SubSynced     bool   `json:"sub_synced,omitempty"`      // 订阅查询是否成功
+	TopupTotal    int64  `json:"topup_total,omitempty"`   // 订阅加购/奖励总额度（>0=已兑换他人码）
+	TopupBalance  int64  `json:"topup_balance,omitempty"` // 加购/奖励剩余额度（×25 = 词元）
+	HasRedeemed   bool   `json:"has_redeemed,omitempty"` // 依据订阅数据的可靠判定
+	SubSynced     bool   `json:"sub_synced,omitempty"`   // 订阅查询是否成功
 	Error         string `json:"error,omitempty"`
 	SyncedAt      string `json:"synced_at,omitempty"`
 }
 
 // inviteRefreshSummary 批量刷新邀请的汇总统计。
 type inviteRefreshSummary struct {
-	Total    int `json:"total"`
+	Total     int `json:"total"`
 	Refreshed int `json:"refreshed"` // 成功拿到邀请码
-	Acquired int `json:"acquired"`  // 其中首次刮出新码
+	Acquired  int `json:"acquired"`  // 其中首次刮出新码
 	Exhausted int `json:"exhausted"` // 额度用尽（EXHAUSTED）
-	Failed   int `json:"failed"`    // 其它错误（登录失效/真人验证/网络等）
-	Skipped  int `json:"skipped"`   // 无 Cookie
+	Failed    int `json:"failed"`    // 其它错误（登录失效/真人验证/网络等）
+	Skipped   int `json:"skipped"`   // 无 Cookie
 }
 
 // aggregateInviteRefresh 汇总批量刷新结果（纯函数，可测试）。
@@ -528,9 +685,41 @@ func (s *Server) runInviteRefresh(a *Account) inviteRefreshOutcome {
 	if inv.Subscription != nil {
 		out.SubSynced = true
 		out.TopupTotal = inv.Subscription.TopupTotal
+		out.TopupBalance = inv.Subscription.TopupBalance
 		out.HasRedeemed = inv.Subscription.HasRedeemed
 	}
 	return out
+}
+
+// runBatch 使用固定 worker 数执行任务，避免为大批量账号一次性创建 goroutine。
+func runBatch[In, Out any](items []In, concurrency int, fn func(In) Out) []Out {
+	outs := make([]Out, len(items))
+	if len(items) == 0 {
+		return outs
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	if concurrency > len(items) {
+		concurrency = len(items)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				outs[idx] = fn(items[idx])
+			}
+		}()
+	}
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return outs
 }
 
 // handleFetchInviteAll 批量刷新邀请状态（默认全部，可传 {"ids":[...]} 限定选中项；并发 3，每账号独立指纹）。
@@ -539,22 +728,16 @@ func (s *Server) handleFetchInviteAll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []string `json:"ids"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // 容忍空 body：空 = 全部账号
-	accounts := s.selectedAccounts(req.IDs)
-	const concurrency = 3
-	outs := make([]inviteRefreshOutcome, len(accounts))
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	for i, a := range accounts {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int, a *Account) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			outs[i] = s.runInviteRefresh(a)
-		}(i, a)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误")
+		return
 	}
-	wg.Wait()
+	if len(req.IDs) > maxBatchIDs {
+		writeErr(w, http.StatusBadRequest, "单批账号数量不能超过 500")
+		return
+	}
+	accounts := s.selectedAccounts(req.IDs)
+	outs := runBatch(accounts, 3, s.runInviteRefresh)
 	writeOK(w, map[string]any{"results": outs, "summary": aggregateInviteRefresh(outs)})
 }
 
@@ -622,8 +805,8 @@ type checkOutcome struct {
 	ID        string `json:"id"`
 	Email     string `json:"email"`
 	OK        bool   `json:"ok"`
-	Skipped   bool   `json:"skipped"`           // 无 Cookie，未发起检测
-	State     string `json:"state,omitempty"`    // 与单账号体检同源状态机
+	Skipped   bool   `json:"skipped"`         // 无 Cookie，未发起检测
+	State     string `json:"state,omitempty"` // 与单账号体检同源状态机
 	Type      string `json:"type,omitempty"`
 	VMState   string `json:"vm_state,omitempty"`
 	Detail    string `json:"detail,omitempty"`
@@ -753,22 +936,16 @@ func (s *Server) handleCheckAll(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []string `json:"ids"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // 容忍空 body：空 = 全部账号
-	accounts := s.selectedAccounts(req.IDs)
-	const concurrency = 3
-	outs := make([]checkOutcome, len(accounts))
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	for i, a := range accounts {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(i int, a *Account) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			outs[i] = s.runAccountCheck(a)
-		}(i, a)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误")
+		return
 	}
-	wg.Wait()
+	if len(req.IDs) > maxBatchIDs {
+		writeErr(w, http.StatusBadRequest, "单批账号数量不能超过 500")
+		return
+	}
+	accounts := s.selectedAccounts(req.IDs)
+	outs := runBatch(accounts, 3, s.runAccountCheck)
 	writeOK(w, map[string]any{"results": outs, "summary": aggregateCheckOutcomes(outs)})
 }
 
@@ -863,31 +1040,31 @@ func mapRedeemStatus(state string) string {
 
 // redeemBatchOutcome 批量兑换的单账号结果。
 type redeemBatchOutcome struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	OK        bool   `json:"ok"`                // 兑换链执行完成（含业务失败如 already_redeemed）
-	Skipped   bool   `json:"skipped"`           // 无 Cookie，未发起兑换
-	State     string `json:"state,omitempty"`    // redeemed/already_redeemed/used_up/invalid/auth_expired/region_limited/http-*/error
-	VMID      string `json:"vm_id,omitempty"`
-	OwnCode   string `json:"own_code,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-	Detail    string `json:"detail,omitempty"`
-	NewStatus string `json:"new_status,omitempty"`
-	Error     string `json:"error,omitempty"`
+	ID         string `json:"id"`
+	Email      string `json:"email"`
+	OK         bool   `json:"ok"`              // 兑换链执行完成（含业务失败如 already_redeemed）
+	Skipped    bool   `json:"skipped"`         // 无 Cookie，未发起兑换
+	State      string `json:"state,omitempty"` // redeemed/already_redeemed/used_up/invalid/auth_expired/region_limited/http-*/error
+	VMID       string `json:"vm_id,omitempty"`
+	OwnCode    string `json:"own_code,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+	NewStatus  string `json:"new_status,omitempty"`
+	Error      string `json:"error,omitempty"`
 	RedeemedAt string `json:"redeemed_at,omitempty"`
 }
 
 // redeemBatchSummary 批量兑换汇总统计。
 type redeemBatchSummary struct {
-	Total          int `json:"total"`
-	Succeeded      int `json:"succeeded"`      // redeemed
+	Total           int `json:"total"`
+	Succeeded       int `json:"succeeded"` // redeemed
 	AlreadyRedeemed int `json:"already_redeemed"`
-	UsedUp     int `json:"used_up"`
-	Invalid    int `json:"invalid"`
+	UsedUp          int `json:"used_up"`
+	Invalid         int `json:"invalid"`
 	AuthExpired     int `json:"auth_expired"`
-	RegionLimited  int `json:"region_limited"`
-	Failed      int `json:"failed"`          // 网络/流程错误（error/http-*）
-	Skipped     int `json:"skipped"`         // 无 Cookie
+	RegionLimited   int `json:"region_limited"`
+	Failed          int `json:"failed"`  // 网络/流程错误（error/http-*）
+	Skipped         int `json:"skipped"` // 无 Cookie
 }
 
 // aggregateRedeemBatch 汇总批量兑换结果（纯函数，可测试）。
@@ -989,6 +1166,94 @@ func (s *Server) runRedeemBatchAccount(id, code string) (out redeemBatchOutcome)
 	return out
 }
 
+// handleAccountSendOTP 为列表中的指定账号发送登录验证码：
+// 使用账号自身的登录邮箱与本账号代理（缺省回退全局代理）。
+func (s *Server) handleAccountSendOTP(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	a, err := s.store.Get(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	}
+	email := strings.TrimSpace(a.Email)
+	if email == "" {
+		writeErr(w, http.StatusBadRequest, "该账号没有登录邮箱，无法发送验证码")
+		return
+	}
+	sessionID, hasAccount, lerr := s.logins.LoginSendOTP(email, effectiveProxy(a.Proxy, s.store.GetSettings().Proxy))
+	if lerr != nil {
+		writeErr(w, http.StatusBadGateway, lerr.Error())
+		return
+	}
+	writeOK(w, map[string]any{
+		"session_id":       sessionID,
+		"email":            email,
+		"has_muse_account": *hasAccount,
+	})
+}
+
+// handleAccountVerifyOTP 校验验证码 → 写回新 Cookie → 自动体检 + 拉取邀请/词元。
+// 这样「每次登录」都会顺带刷新：账号状态、词元额度、邀请码与已用/剩余次数。
+// 请求体：{"session_id":"...","code":"123456"}
+func (s *Server) handleAccountVerifyOTP(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		SessionID string `json:"session_id"`
+		Code      string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式错误")
+		return
+	}
+	if strings.TrimSpace(req.Code) == "" {
+		writeErr(w, http.StatusBadRequest, "请填写验证码")
+		return
+	}
+	res, lerr := s.logins.LoginVerify(req.SessionID, req.Code)
+	if lerr != nil {
+		writeErr(w, http.StatusBadGateway, lerr.Error())
+		return
+	}
+	if strings.TrimSpace(res.Cookie) == "" {
+		writeErr(w, http.StatusBadGateway, "登录成功但未取到 Cookie，请重试")
+		return
+	}
+	if uerr := s.store.Update(id, func(x *Account) error {
+		x.Cookie = s.crypto.Encrypt(res.Cookie)
+		return nil
+	}); uerr != nil {
+		writeErr(w, http.StatusInternalServerError, "Cookie 保存失败："+uerr.Error())
+		return
+	}
+	// 登录后自动刷新：体检 + 邀请/订阅并行执行，任一失败不影响另一个
+	var (
+		wg         sync.WaitGroup
+		check      checkOutcome
+		invite     inviteRefreshOutcome
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if fresh, err := s.store.Get(id); err == nil {
+			check = s.runAccountCheck(fresh)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if fresh, err := s.store.Get(id); err == nil {
+			invite = s.runInviteRefresh(fresh)
+		}
+	}()
+	wg.Wait()
+
+	writeOK(w, map[string]any{
+		"cookie_len":    len(res.Cookie),
+		"hatch_sess_len": res.HatchSessLen,
+		"check":         check,
+		"invite":        invite,
+	})
+}
+
 // handleRedeemBatch 邀请码批量兑换：同一码并发兑换多个选中账号（并发 3，
 // 每账号独立指纹防关联），结果逐账号写回并返回明细+汇总统计。
 // 请求体：{"code":"XXXXXX","ids":["acc_...",...]}
@@ -1006,24 +1271,25 @@ func (s *Server) handleRedeemBatch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请填写邀请码")
 		return
 	}
-	if len(req.IDs) == 0 {
+	if len(req.IDs) > maxBatchIDs {
+		writeErr(w, http.StatusBadRequest, "单批账号数量不能超过 500")
+		return
+	}
+	ids := make([]string, 0, len(req.IDs))
+	seen := make(map[string]bool, len(req.IDs))
+	for _, id := range req.IDs {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
 		writeErr(w, http.StatusBadRequest, "请至少选择一个账号")
 		return
 	}
-	const concurrency = 3
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, concurrency)
-	outs := make([]redeemBatchOutcome, len(req.IDs))
-	for i, id := range req.IDs {
-		wg.Add(1)
-		go func(i int, id string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			outs[i] = s.runRedeemBatchAccount(id, code)
-		}(i, id)
-	}
-	wg.Wait()
+	outs := runBatch(ids, 3, func(id string) redeemBatchOutcome {
+		return s.runRedeemBatchAccount(id, code)
+	})
 	writeOK(w, map[string]any{"results": outs, "summary": aggregateRedeemBatch(outs), "code": code})
 }
 
@@ -1098,9 +1364,15 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		cp := *a
 		if reveal {
 			for _, v := range []*string{&cp.Password, &cp.APIKey, &cp.Cookie} {
-				if pt, err := s.crypto.Decrypt(*v); err == nil {
-					*v = pt
+				if *v == "" {
+					continue
 				}
+				pt, err := s.crypto.Decrypt(*v)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "明文导出失败："+err.Error())
+					return
+				}
+				*v = pt
 			}
 		}
 		out = append(out, &cp)
@@ -1137,11 +1409,20 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	unconverted := 0
 	for _, a := range db.Accounts {
+		if a == nil {
+			writeErr(w, http.StatusBadRequest, "导入文件包含空账号记录")
+			return
+		}
 		// enc: 前缀密文原样入库（同主密钥可直接使用）；明文则按当前主密钥加密。
-		for _, f := range []*string{&a.Password, &a.APIKey} {
-			if *f != "" && !IsEncrypted(*f) {
-				*f = s.crypto.Encrypt(*f)
+		for _, f := range []*string{&a.Password, &a.APIKey, &a.Cookie} {
+			if *f == "" {
+				continue
 			}
+			if IsEncrypted(*f) {
+				unconverted++
+				continue
+			}
+			*f = s.crypto.Encrypt(*f)
 		}
 	}
 	var added, imported, skipped int

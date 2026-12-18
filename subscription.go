@@ -1,14 +1,17 @@
 // subscription.go — muse.ai 订阅/加购额度查询（Next.js Server Action）。
-// 实测协议（2026-11-17 用户抓包 + 探针真实验证）：
+// 实测协议（2026-11-25 抓包复现 + 探针真实验证）：
 //   POST /  (flight server action)
 //   Content-Type: text/plain;charset=UTF-8
 //   Accept: text/x-component
-//   Next-Action: 40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63   ← 订阅查询 action ID
-//   Next-Router-State-Tree: (authenticated)/(shell) 页面树
-//   Body: {"a":"$@1","q":"","i":false}                        ← 恰 27 字节，回显在响应首行
-//   响应: Flight 流，每行 "N:JSON"；"1:" 行含 {success, subscription:{...}}。
+//   Next-Action: 40b8543b16fd341fb0eabb78dda06647b09e0e8472   ← fetchSubscriptionAction（2026-12-18 部署）
+//   Next-Router-State-Tree: (authenticated)/(shell) 页面树（与旧版一致）
+//   Body: [{"includeAgreement":true}]                        ← 恰 26 字节（旧版为 {"a":"$@1",...} 信封，已变更）
+//   响应: Flight 流，每行 "N:JSON"；"1:" 行含 {success, subscription:{...}}，结构与旧版兼容。
+// 历史备注：2026-11-17 抓包时 ID 为 40e0249e...，请求体为 {"a":"$@1","q":"","i":false}（27 字节）；
+// 2026-11-25 09:51 部署（dpl_42RA7UDhzXC3e3rcHqXLkegGckiK）后 ID 与请求体均变更；2026-12-18 09:32 部署（dpl_7CYiogbn65waUptDAJcMd1p4iVz7）再次换 ID（请求体不变）。
 // 关键用途：topupTotal > 0 即账号有加购/邀请奖励额度 —— 这是「已兑换他人邀请码」
-// 的可靠判定信号（invite 接口的 has_redeemed_invite_code 字段实测恒为 false，不可信）。
+// 的可靠判定信号；另外新版 /api/hatch/invite 的 has_redeemed_invite_code 字段已修好
+// （旧版恒为 false 不可信），订阅查询失败时可作为兑换单判定的后备信号（见 invite.go）。
 // 注意：action ID 与部署绑定，next 部署后可能变动；失败时不阻断邀请主流程，
 // 仅将订阅信息置空（前端显示「未同步」）。
 package main
@@ -23,11 +26,11 @@ import (
 	"time"
 )
 
-// subActionID 订阅查询 Server Action ID（2026-11-17 抓包确认）。
-const subActionID = "40e0249eeae158685b6a8d0c3b203f53dd4f2c7d63"
+// subActionID 订阅查询 Server Action ID（2026-11-25 抓包确认，dpl_42RA7UDhzXC3e3rcHqXLkegGckiK）。
+const subActionID = "40b8543b16fd341fb0eabb78dda06647b09e0e8472"
 
-// subActionBody 与浏览器一致的 27 字节请求体（回显在响应 0: 行）。
-const subActionBody = `{"a":"$@1","q":"","i":false}`
+// subActionBody 与浏览器一致的 26 字节请求体（数组参数形态）。
+const subActionBody = `[{"includeAgreement":true}]`
 
 // subActionStateTree (authenticated)/(shell)/__PAGE__ 页面树（URL 编码形态）。
 const subActionStateTree = `%5B%22%22%2C%7B%22children%22%3A%5B%22(authenticated)%22%2C%7B%22children%22%3A%5B%22(shell)%22%2C%7B%22children%22%3A%5B%5B%22path%22%2C%22%22%2C%22oc%22%2Cnull%5D%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C0%5D%7D%2Cnull%2Cnull%2C16%5D`

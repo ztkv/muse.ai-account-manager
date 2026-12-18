@@ -2,19 +2,9 @@
 
 A locally-run web tool for managing muse.ai accounts — a single Go binary with zero third-party dependencies.
 
-Email-code login for multiple accounts, encrypted cookie storage, account admission health checks, invite-code scratching / batch redemption, and subscription quota (token) tracking — everything happens **on your own machine**; no data is ever uploaded to any third party.
+Email-code login for multiple accounts, encrypted cookie storage, account admission health checks, invite-code scratching / batch redemption, and subscription quota (token) tracking — everything runs **on your own machine**. Account data stays local, while login, health-check, and invite requests send the required credentials to muse.ai.
 
-**AFF MUSE invitation code Enter during registration to get 1 billion words tokens**
-EZNCZT<br>
-6XNGZL<br>
-MYLMEO<br>
-ZCT7ZR<br>
-IV9ST1<br>
-A4L5EO<br>
-9TPZTU<br>
-EXH6W3<br>
-
-[中文](README.md) · **English**
+[中文](README.md) · **English** · [Project brief for AI handoff](PROJECT.md)
 
 > ⚠️ This tool is intended for personal management of your own accounts only. Please comply with the muse.ai Terms of Service; mass sign-ups, risk-control evasion and other abuse are outside this tool's design goals.
 
@@ -28,6 +18,7 @@ EXH6W3<br>
   - ⛔ Region-limited / waitlist (hatchAdmissionInvalidated)
   - 🤖 Human-verification challenge (checkpoint_url)
   - ⌛ Login expired / ⚠️ undetermined
+- **Inline email-code login**: every row has a "📩 Code" button — a successful login writes the new cookie and auto-refreshes that account's status, tokens and invite counts
 - **Invite codes**:
   - First-time "scratch" is automatic (GET shows the info → POST generates the code / refreshes live counts)
   - Live redemption counts (POST data is authoritative; no stale caching)
@@ -101,11 +92,11 @@ chmod +x muse-manager-linux-amd64
 
 `-open` opens the browser automatically, or visit <http://127.0.0.1:8787> manually. Press Ctrl+C to stop.
 
-The service binds to `127.0.0.1` by default (local only). Common flags:
+The service binds to `127.0.0.1` by default and validates Host, Origin, and JSON content types. Non-loopback addresses such as `0.0.0.0` **require** an access token; use an SSH tunnel plus HTTPS for remote access.
 
 | Flag | Description |
 |---|---|
-| `-addr` | Listen address, default `127.0.0.1:8787` (use `0.0.0.0:8787` for LAN access — combine with an access token) |
+| `-addr` | Listen address, default `127.0.0.1:8787` (non-loopback addresses such as `0.0.0.0:8787` require an access token) |
 | `-data` | Data directory, default `./data` |
 | `-open` | Open the browser after startup |
 
@@ -168,7 +159,8 @@ Migrating to another machine: copy the program plus `data/` and run. `accounts.j
 
 ### 9. Security notes
 
-- Keep the default `127.0.0.1` binding; do not expose it to the public internet. For remote use, prefer an SSH tunnel plus an access token
+- Keep the default `127.0.0.1` binding. Local token-free mode rejects forged Host and cross-origin requests, but setting `MUSE_ACCESS_TOKEN` is still recommended
+- Do not expose the service to the public internet; for remote use, prefer an SSH tunnel + access token + HTTPS
 - `key.bin` and exported backups are equivalent to account credentials — never share them or commit them to a repository
 - Before sharing screenshots, make sure they contain no real emails or invite codes
 - A cookie is a login credential: if you suspect a leak, simply log in again on muse.ai to invalidate the old cookie
@@ -185,22 +177,25 @@ Migrating to another machine: copy the program plus `data/` and run. `accounts.j
 | ⌛ Login expired | The cookie expired: run "📩 Email-code login" again |
 | 🎁 Quota exhausted | The account's invite quota is used up (EXHAUSTED); no more scratching |
 | 🎁 403 Forbidden | Usually muse.ai risk control or a regional block — switch proxy exit and retry |
-| How is "redeemed another code" determined | Based on subscription data `topupTotal > 0` (invite rewards only come from redeeming someone's code or paying) — far more reliable than the invite API's `has_redeemed_invite_code` field |
+| How is "redeemed another code" determined | Based on subscription data `topupTotal > 0` (invite rewards only come from redeeming someone's code or paying); if the subscription query is unavailable, it falls back to the invite API's self-reported `has_redeemed_invite_code` field (reliable again since the 2026-11-25 deploy) |
+| How to maintain the "Muse Mail" column | Mailbox capability is only returned through the encrypted gateway, so it cannot be probed over plain HTTP. In muse.ai, open Settings → Connectors and search for "MUSE邮箱": found = enabled, not found = not enabled; mark it in this tool's edit dialog and optionally add the mailbox address |
+| Subscription query returns Server Action 409 | muse.ai changed the action ID in a deploy: rebuild with the latest version (the action ID is deploy-bound and maintained per release); a subscription failure never blocks invite-code sync |
 | key.bin lost | Encrypted cookies can no longer be decrypted; each account must be re-logged-in. Back up the whole `data/` directory routinely |
 | Decryption fails after import | Encrypted backups must be paired with the original `key.bin`; for cross-machine imports use a plaintext export (re-encrypted on import) |
 
 ## Security design
 
-- Sensitive fields (cookies, etc.) are all AES-256-GCM encrypted; the master key can be set via the `MUSE_MASTER_KEY` environment variable (defaults to an auto-generated `data/key.bin`)
-- The service binds to `127.0.0.1` by default; set the `MUSE_ACCESS_TOKEN` environment variable to enable token auth
-- Atomic writes (temp file + rename); never silently degrades to plaintext if the crypto RNG fails
+- Sensitive fields are AES-256-GCM encrypted on create, edit, and import; the master key can be set via `MUSE_MASTER_KEY` (defaults to an auto-generated `data/key.bin`)
+- The service binds to `127.0.0.1` by default; local mode validates Host/Origin/Content-Type, and non-loopback listeners require `MUSE_ACCESS_TOKEN`
+- Web login uses an HttpOnly, SameSite=Strict session cookie; access tokens are no longer stored in URLs or localStorage
+- Atomic writes use unique temporary files; cryptographic randomness failures never fall back to plaintext
 - Outbound requests replicate browser headers (Sec-Fetch-* / sec-ch-ua / CSRF token) with two-level automatic CSRF retry
 
 ## CLI
 
 ```
 muse-manager serve     [-addr 127.0.0.1:8787] [-data data] [-open]
-muse-manager add       -email a@b.c [-plan free] [-status active] [-tags tag1,tag2] [-notes …]
+muse-manager add       -email a@b.c [-login-type email_code] [-code-email xx] [-cookie …] [-password …] [-apikey …] [-plan free] [-status active] [-tags tag1,tag2] [-notes …]
 muse-manager list      [-data data]
 muse-manager show      <ID or email keyword> [-data data] [-reveal]
 muse-manager invite    <ID or email keyword> [-data data]          # fetch invite info (cookie required)
@@ -226,10 +221,10 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o mus
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o muse-manager-linux-arm64 .
 ```
 
-Go ≥ 1.22, pure standard library, no third-party dependencies.
+Go ≥ 1.25, pure standard library, no third-party dependencies.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
 
-
+> AI生成

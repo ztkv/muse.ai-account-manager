@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +24,9 @@ func mockFlightSub(t *testing.T, status int, flight string) *httptest.Server {
 		if r.Header.Get("Accept") != "text/x-component" {
 			t.Error("订阅查询应带 Accept: text/x-component")
 		}
+		if rb, err := io.ReadAll(r.Body); err != nil || string(rb) != subActionBody {
+			t.Errorf("订阅查询请求体应为 subActionBody: got %q err=%v", string(rb), err)
+		}
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(flight))
 	}))
@@ -33,6 +37,30 @@ func mockFlightSub(t *testing.T, status int, flight string) *httptest.Server {
 // 用户抓包的真实响应形态（2026-11-17，订阅 FREE + 加购额度 40000000）。
 const realFlight = `0:{"a":"$@1","q":"","i":false}
 1:{"success":true,"subscription":{"subscriptionType":"FREE","tier":{"tierId":"hatch_free","tierCode":"HATCH_FREE","isPaid":false},"usage":{"state":"METERED","percentUsed":0,"quotaStatus":"SUFFICIENT"},"topupBalance":40000000,"topupTotal":40000000,"topupEligible":true}}`
+
+// 2026-11-25 部署后抓包的真实响应形态（topupBalance=1240000000 ↔「剩余 310 亿个口令」，1 单位=25 词元）。
+const realFlight20261125 = `0:{"a":"$@1","q":"","i":false}
+1:{"success":true,"subscription":{"subscriptionType":"FREE","tier":{"tierId":"hatch_free","name":"Muse 免费版","tierCode":"HATCH_FREE","isPaid":false,"rank":0},"usage":{"state":"METERED","percentUsed":0,"resetsAt":1796096531,"quotaStatus":"SUFFICIENT"},"statusSubtitle":"周限额重置时间：12月1日","topupBalance":1240000000,"topupTotal":1240000000,"topupEligible":true}}`
+
+func TestFetchSubscriptionRealFlight20261125(t *testing.T) {
+	ts := mockFlightSub(t, http.StatusOK, realFlight20261125)
+	sub, err := fetchSubscriptionFrom(ts.URL, "hatch_sess=abc", "sub-new@x.com", "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.TierName != "Muse 免费版" || sub.TierCode != "HATCH_FREE" {
+		t.Fatalf("tier 解析错误: %+v", sub)
+	}
+	if sub.TopupTotal != 1240000000 || sub.TopupBalance != 1240000000 {
+		t.Fatalf("加购额度解析错误: %+v", sub)
+	}
+	if sub.ResetsAt != 1796096531 {
+		t.Fatalf("resetsAt 解析错误: %d", sub.ResetsAt)
+	}
+	if !sub.HasRedeemed {
+		t.Fatal("topupTotal>0 应派生 HasRedeemed=true")
+	}
+}
 
 func TestFetchSubscriptionRealFlight(t *testing.T) {
 	ts := mockFlightSub(t, http.StatusOK, realFlight)
