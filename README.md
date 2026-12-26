@@ -70,12 +70,25 @@ IV9ST1 · A4L5EO · 9TPZTU · EXH6W3<br>
 
 也可以自行构建（见下方「构建」）。
 
+### 2.5 Docker 部署（可选）
+
+仓库根目录含 `Dockerfile` / `docker-compose.yml` / `.env.example`，一键容器化：
+
+1. 复制 `.env.example` 为 `.env`，设置 `MUSE_ACCESS_TOKEN`（容器绑定 0.0.0.0，必填，未设置服务拒绝启动）
+2. `docker compose up -d`（首次启动自动构建镜像）；或手动 `docker build -t ztkv/muse-manager:latest .` 后 `docker run -d -p 8787:8787 -e MUSE_ACCESS_TOKEN=xxx -v $(pwd)/data:/app/data ztkv/muse-manager:latest`
+3. 访问 `http://127.0.0.1:8787`，用令牌登录
+
+要点：账号库与主密钥成对持久化在宿主机 `./data`（`-v ./data:/app/data`），删容器不丢数据；`MUSE_PROXY` 配代理，Docker Desktop（Mac/Windows）下宿主机代理填 `socks5://host.docker.internal:10808`；ARM64 用 `docker buildx build --platform linux/arm64`。镜像内置健康检查（`/api/health`）。Linux 下容器以非 root 运行，若 `./data` 属主不对先 `sudo chown -R $(id -u):$(id -g) ./data`。
+
 ### 3. 目录结构
 
 ```
 muse-account-manager/
 ├── muse-manager.exe        # 主程序（Linux 为对应二进制）
 ├── 启动账号管理.bat         # Windows 一键启动
+├── Dockerfile              # Docker 镜像（多阶段构建，含健康检查）
+├── docker-compose.yml      # Compose 编排（自动读 .env）
+├── .env.example            # 环境变量模板
 └── data/                   # 首次运行自动生成
     ├── accounts.json       # 账号库（敏感字段为 AES-256-GCM 密文）
     ├── key.bin             # 主密钥（首次运行自动生成）

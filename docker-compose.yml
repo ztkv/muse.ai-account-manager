@@ -1,0 +1,18 @@
+# muse.ai 账号管理器 —— Docker Compose 编排
+# 用法：复制 .env.example 为 .env 并设置令牌 → docker compose up -d
+services:
+  muse-manager:
+    build: .
+    image: ztkv/muse-manager:latest
+    container_name: muse-manager
+    ports:
+      - "8787:8787"
+    environment:
+      # 容器绑定 0.0.0.0，此令牌必填；未设置服务拒绝启动
+      MUSE_ACCESS_TOKEN: ${MUSE_ACCESS_TOKEN:?请先在 .env 里设置 MUSE_ACCESS_TOKEN}
+      # muse.ai 访问代理；容器内访问宿主机代理用 host.docker.internal（见 .env.example）
+      MUSE_PROXY: ${MUSE_PROXY:-}
+    volumes:
+      # 账号库 + 主密钥必须成对持久化；删掉这行数据会随容器重建丢失
+      - ./data:/app/data
+    restart: unless-stopped

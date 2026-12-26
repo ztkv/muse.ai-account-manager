@@ -62,6 +62,9 @@ D:\muse-account-manager\
 ├── docs/release-v0.0.2.md    # Release 正文草稿 v0.0.2（当前版本，`## 正文` 之后会被脚本取用）
 ├── release-assets/       # README 里引用的 5 张界面截图
 ├── demo-data/            # 演示数据（假的账号+key，供他人试用）
+├── Dockerfile            # Docker 镜像（多阶段构建：golang 构建 → alpine 运行，非 root，含 HEALTHCHECK）
+├── docker-compose.yml    # Compose 编排（读 .env，MUSE_ACCESS_TOKEN 必填）
+├── .env.example          # 环境变量模板（.env 已被 .gitignore 忽略）
 ├── data/                 # ★真实数据，已 .gitignore，禁止提交
 └── 启动账号管理.bat       # 一键启动（设置 MUSE_PROXY 并 serve -open）
 ```
@@ -256,6 +259,8 @@ $env:MUSE_PROXY='socks5://127.0.0.1:10808'; .\muse-manager.exe serve
 ```powershell
 git add -A; git commit -m "..."; git push origin main   # 首次 push 会弹 GitHub 登录（GCM）
 ```
+
+Docker 镜像（本机未装 Docker，文件已写、未实测构建）：`docker build -t ztkv/muse-manager:latest .`（ARM64 用 `docker buildx build --platform linux/arm64`）；容器绑定 0.0.0.0 故 `MUSE_ACCESS_TOKEN` 必填，数据卷 `./data:/app/data` 必须持久化（accounts.json 与 key.bin 成对）。
 
 **坑**：PowerShell 5.1 读无 BOM 的 UTF-8 脚本会按 ANSI 解析导致报错，.ps1 必须存为 UTF-8 **带 BOM**；发布脚本用 `$args` 数组 splat 会变成位置传参报错，必须显式命名传参。
 

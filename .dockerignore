@@ -1,0 +1,14 @@
+# 构建上下文排除：真实数据、临时文件、本地二进制、截图与探针工具都不进镜像
+data/
+.temp/
+.git/
+*.exe
+muse-manager-linux-*
+release-assets/
+demo-data/
+tools/
+*.bat
+Dockerfile
+docker-compose.yml
+.dockerignore
+.env
