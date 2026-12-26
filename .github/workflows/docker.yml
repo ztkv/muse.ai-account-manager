@@ -36,6 +36,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
+            type=raw,value=latest
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
 
@@ -53,14 +54,16 @@ jobs:
       - name: Make image publicly pullable
         continue-on-error: true
         run: |
+          # GHCR 包名保留仓库原名（带点），按精确名匹配；Actions 建的包默认私有
           PKG_ID=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             "https://api.github.com/user/packages?package_type=container" \
-            | jq -r '.[] | select(.name | contains("muse-account-manager")) | .id' | head -1)
+            | jq -r '.[] | select(.name == "muse.ai-account-manager") | .id' | head -1)
           if [ -n "$PKG_ID" ]; then
             echo "visibility -> $(curl -s -X PUT -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
               -H "Content-Type: application/json" \
               -d '{"visibility":"public"}' \
               "https://api.github.com/user/packages/$PKG_ID/visibility" | jq -r '.visibility')"
           else
-            echo "package not found yet; set visibility manually on ghcr.io"
+            echo "package not found; set visibility manually on ghcr.io"
+            exit 1
           fi

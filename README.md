@@ -67,7 +67,7 @@ IV9ST1 · A4L5EO · 9TPZTU · EXH6W3<br>
 | `muse-manager.exe` | Windows x64 |
 | `muse-manager-linux-amd64` | Linux x86_64 |
 | `muse-manager-linux-arm64` | Linux arm64（树莓派 / ARM 服务器等） |
-| `docker pull ghcr.io/ztkv/muse-manager:latest` | Docker（amd64 / arm64，GHCR 自动构建） |
+| `docker pull ghcr.io/ztkv/muse.ai-account-manager:latest` | Docker（amd64 / arm64，GHCR 自动构建） |
 
 也可以自行构建（见下方「构建」）。
 
@@ -76,7 +76,7 @@ IV9ST1 · A4L5EO · 9TPZTU · EXH6W3<br>
 仓库根目录含 `Dockerfile` / `docker-compose.yml` / `.env.example`，一键容器化：
 
 1. 复制 `.env.example` 为 `.env`，设置 `MUSE_ACCESS_TOKEN`（容器绑定 0.0.0.0，必填，未设置服务拒绝启动）
-2. `docker compose up -d`（首次启动自动构建镜像；镜像已自动发布在 GHCR：`docker pull ghcr.io/ztkv/muse-manager:latest`，main 分支每次推送自动构建，版本 tag 发布时自动打版本号）；或手动 `docker build -t ztkv/muse-manager:latest .` 后 `docker run -d -p 8787:8787 -e MUSE_ACCESS_TOKEN=xxx -v $(pwd)/data:/app/data ztkv/muse-manager:latest`
+2. `docker compose up -d`（首次启动自动构建镜像；镜像已自动发布在 GHCR：`docker pull ghcr.io/ztkv/muse.ai-account-manager:latest`，main 分支每次推送自动构建，版本 tag 发布时自动打版本号）；或手动 `docker build -t ztkv/muse-manager:latest .` 后 `docker run -d -p 8787:8787 -e MUSE_ACCESS_TOKEN=xxx -v $(pwd)/data:/app/data ztkv/muse-manager:latest`
 3. 访问 `http://127.0.0.1:8787`，用令牌登录
 
 要点：账号库与主密钥成对持久化在宿主机 `./data`（`-v ./data:/app/data`），删容器不丢数据；`MUSE_PROXY` 配代理，Docker Desktop（Mac/Windows）下宿主机代理填 `socks5://host.docker.internal:10808`；ARM64 镜像已由 GHCR Actions 自动构建（`docker buildx build --platform linux/arm64` 手动构建亦可）。镜像内置健康检查（`/api/health`）。Linux 下容器以非 root 运行，若 `./data` 属主不对先 `sudo chown -R $(id -u):$(id -g) ./data`。

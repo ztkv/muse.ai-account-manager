@@ -1,10 +1,10 @@
 # muse.ai 账号管理器 —— Docker Compose 编排
 # 用法：复制 .env.example 为 .env 并设置令牌 → docker compose up -d
-#       （镜像已发布在 GHCR：ghcr.io/ztkv/muse-manager:latest；本地构建优先级更高）
+#       （镜像已发布在 GHCR：ghcr.io/ztkv/muse.ai-account-manager:latest；本地构建优先级更高）
 services:
   muse-manager:
     build: .
-    image: ghcr.io/ztkv/muse-manager:latest
+    image: ghcr.io/ztkv/muse.ai-account-manager:latest
     container_name: muse-manager
     ports:
       - "8787:8787"

@@ -67,7 +67,7 @@ Download the file for your platform from [Releases](../../releases) into a dedic
 | `muse-manager.exe` | Windows x64 |
 | `muse-manager-linux-amd64` | Linux x86_64 |
 | `muse-manager-linux-arm64` | Linux arm64 (Raspberry Pi / ARM servers) |
-| `docker pull ghcr.io/ztkv/muse-manager:latest` | Docker (amd64 / arm64, auto-built on GHCR) |
+| `docker pull ghcr.io/ztkv/muse.ai-account-manager:latest` | Docker (amd64 / arm64, auto-built on GHCR) |
 
 You can also build it yourself (see [Build](#build)).
 
@@ -76,7 +76,7 @@ You can also build it yourself (see [Build](#build)).
 The repo root ships `Dockerfile` / `docker-compose.yml` / `.env.example` for one-command containerization:
 
 1. Copy `.env.example` to `.env` and set `MUSE_ACCESS_TOKEN` (the container binds 0.0.0.0, so this is mandatory — the service refuses to start without it)
-2. `docker compose up -d` (builds the image on first start; the image is also auto-published to GHCR: `docker pull ghcr.io/ztkv/muse-manager:latest` — every push to main rebuilds it, version tags get versioned builds); or manually `docker build -t ztkv/muse-manager:latest .` then `docker run -d -p 8787:8787 -e MUSE_ACCESS_TOKEN=xxx -v $(pwd)/data:/app/data ztkv/muse-manager:latest`
+2. `docker compose up -d` (builds the image on first start; the image is also auto-published to GHCR: `docker pull ghcr.io/ztkv/muse.ai-account-manager:latest` — every push to main rebuilds it, version tags get versioned builds); or manually `docker build -t ztkv/muse-manager:latest .` then `docker run -d -p 8787:8787 -e MUSE_ACCESS_TOKEN=xxx -v $(pwd)/data:/app/data ztkv/muse-manager:latest`
 3. Open `http://127.0.0.1:8787` and log in with the token
 
 Notes: the account store and master key persist on the host in `./data` (`-v ./data:/app/data`) — removing the container keeps your data; set `MUSE_PROXY` for the proxy — on Docker Desktop (Mac/Windows) point it at the host proxy via `socks5://host.docker.internal:10808`; ARM64 images are auto-built by the GHCR Actions workflow (`docker buildx build --platform linux/arm64` works manually too). The image ships with a health check (`/api/health`). On Linux the container runs as non-root — if `./data` has wrong ownership, run `sudo chown -R $(id -u):$(id -g) ./data` first.
